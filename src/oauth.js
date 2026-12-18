@@ -73,7 +73,11 @@ export function detectChromiumBrowser() {
   return null;
 }
 
-export function launchLoginBrowser(url, { useDefaultBrowser = false } = {}) {
+export function launchLoginBrowser(url, {
+  useDefaultBrowser = false,
+  platform = process.platform,
+  spawnImpl = spawn,
+} = {}) {
   if (!useDefaultBrowser) {
     const browser = detectChromiumBrowser();
     if (browser) {
@@ -86,7 +90,7 @@ export function launchLoginBrowser(url, { useDefaultBrowser = false } = {}) {
         `--user-data-dir=${tmpDir}`,
         url,
       ];
-      const child = spawn(browser.executable, args, {
+      const child = spawnImpl(browser.executable, args, {
         detached: true,
         stdio: 'ignore',
       });
@@ -95,18 +99,20 @@ export function launchLoginBrowser(url, { useDefaultBrowser = false } = {}) {
     }
   }
 
-  if (process.platform === 'win32') {
-    const child = spawn('cmd.exe', ['/c', 'start', '', url], {
+  if (platform === 'win32') {
+    const safeUrl = url.replace(/"/g, '%22');
+    const child = spawnImpl('cmd.exe', ['/d', '/c', 'start', '""', `"${safeUrl}"`], {
       detached: true,
       stdio: 'ignore',
       windowsHide: true,
+      windowsVerbatimArguments: true,
     });
     child.unref();
-  } else if (process.platform === 'darwin') {
-    const child = spawn('open', [url], { detached: true, stdio: 'ignore' });
+  } else if (platform === 'darwin') {
+    const child = spawnImpl('open', [url], { detached: true, stdio: 'ignore' });
     child.unref();
   } else {
-    const child = spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+    const child = spawnImpl('xdg-open', [url], { detached: true, stdio: 'ignore' });
     child.unref();
   }
   return { mode: 'default', browserName: 'default browser', child: null, tmpDir: null };
@@ -233,7 +239,7 @@ export async function runIsolatedOAuthLogin({
     try {
       const reqUrl = new URL(req.url || '/', `http://localhost:${actualPort}`);
       if (reqUrl.pathname !== '/auth/callback') {
-        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8' });
+        res.writeHead(404, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
         res.end('Not Found');
         return;
       }
@@ -241,7 +247,7 @@ export async function runIsolatedOAuthLogin({
       const error = reqUrl.searchParams.get('error');
       const errorDesc = reqUrl.searchParams.get('error_description');
       if (error) {
-        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
         res.end(`Login failed: ${error}${errorDesc ? ` (${errorDesc})` : ''}`);
         rejectResult(new Error(`OAuth login failed: ${error}${errorDesc ? ` (${errorDesc})` : ''}`));
         return;
@@ -250,7 +256,7 @@ export async function runIsolatedOAuthLogin({
       const returnedState = reqUrl.searchParams.get('state');
       const code = reqUrl.searchParams.get('code');
       if (!code || returnedState !== state) {
-        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8' });
+        res.writeHead(400, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
         res.end('Invalid OAuth state or missing code.');
         rejectResult(new Error('Invalid OAuth callback state or missing authorization code.'));
         return;
@@ -265,12 +271,11 @@ export async function runIsolatedOAuthLogin({
         fetchImpl,
       });
 
-      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
-      res.end(SUCCESS_HTML);
-      resolveResult(authObj);
+      res.writeHead(200, { 'content-type': 'text/html; charset=utf-8', connection: 'close' });
+      res.end(SUCCESS_HTML, () => resolveResult(authObj));
     } catch (err) {
       if (!res.headersSent) {
-        res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8' });
+        res.writeHead(500, { 'content-type': 'text/plain; charset=utf-8', connection: 'close' });
         res.end(`Login exchange error: ${err.message}`);
       }
       rejectResult(err);
@@ -297,6 +302,7 @@ export async function runIsolatedOAuthLogin({
     stdout.write(`已自动打开隔离的 ${browserHandle.browserName} 隐私窗口，请在窗口中直接登录（不会影响已保存的旧账号）...\n`);
   } else {
     stdout.write('已在默认浏览器中打开登录页面（请直接登录目标账号，切勿点击旧账号的“退出登录”）...\n');
+    stdout.write(`如浏览器未自动打开，请手动复制链接打开:\n${authorizeUrl}\n`);
   }
 
   let timer = null;
@@ -314,7 +320,18 @@ export async function runIsolatedOAuthLogin({
   } finally {
     if (timer) clearTimeout(timer);
     process.off('SIGINT', onSigInt);
-    await new Promise((resolve) => server.close(() => resolve()));
+    await new Promise((resolve) => {
+      const forceCloseTimer = setTimeout(() => {
+        server.closeAllConnections?.();
+        resolve();
+      }, 150);
+      forceCloseTimer.unref();
+      server.close(() => {
+        clearTimeout(forceCloseTimer);
+        resolve();
+      });
+      server.closeIdleConnections?.();
+    });
     // Brief delay so the browser renders the "登录成功" page before closing
     setTimeout(() => cleanupLoginBrowser(browserHandle), 900).unref();
   }

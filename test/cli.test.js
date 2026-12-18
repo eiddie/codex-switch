@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import http from 'node:http';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { buildProxyCodexArgs, cmdCheck, cmdUsage, cmdWarmup, formatDurationShort, isWindowIdle } from '../src/commands.js';
-import { buildAuthorizeUrl, generatePkce } from '../src/oauth.js';
+import { buildProxyCodexArgs, cmdCheck, cmdRun, cmdUsage, cmdWarmup, formatDurationShort, isWindowIdle, warmupSingleAccount } from '../src/commands.js';
+import { buildAuthorizeUrl, generatePkce, launchLoginBrowser, runIsolatedOAuthLogin } from '../src/oauth.js';
 import { createStore } from '../src/store.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -134,6 +136,12 @@ test('cmdCheck reports OK and REVOKED accounts accurately without leaking tokens
     assert.match(output, /cx use good/);
     assert.doesNotMatch(output, new RegExp(secretOk));
     assert.doesNotMatch(output, new RegExp(secretRevoked));
+    assert.equal(store.isCoolingDown('bad'), true);
+    assert.equal(store.isCoolingDown('good'), false);
+
+    // If "bad" recovers later, REVOKED cooldown is cleared automatically
+    await cmdCheck(store, { stdout: { write: () => {} }, fetchImpl: async () => ({ status: 200 }) });
+    assert.equal(store.isCoolingDown('bad'), false);
   } finally {
     fs.rmSync(codexHome, { recursive: true, force: true });
   }
@@ -314,4 +322,144 @@ test('cmdWarmup skips active/limited/revoked accounts and only wakes idle 5h win
   } finally {
     fs.rmSync(codexHome, { recursive: true, force: true });
   }
+});
+
+test('launchLoginBrowser quotes URL verbatim on Windows to preserve & query params', () => {
+  const calls = [];
+  const fakeSpawn = (cmd, args, opts) => {
+    calls.push({ cmd, args, opts });
+    return { unref() {} };
+  };
+  const url = 'https://auth.openai.com/oauth/authorize?response_type=code&client_id=app_123&state=xyz';
+  launchLoginBrowser(url, { useDefaultBrowser: true, platform: 'win32', spawnImpl: fakeSpawn });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].cmd, 'cmd.exe');
+  assert.deepEqual(calls[0].args, ['/d', '/c', 'start', '""', `"${url}"`]);
+  assert.equal(calls[0].opts.windowsVerbatimArguments, true);
+});
+
+test('warmupSingleAccount syncs refreshed rotating token back to active auth.json', async () => {
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-warmup-sync-'));
+  try {
+    const store = createStore({ codexHome });
+    const expiredJwt = makeJwt({ sub: 'acct-a', email: 'a@example.com', exp: Math.floor(Date.now() / 1000) - 60 });
+    const freshJwt = makeJwt({ sub: 'acct-a', email: 'a@example.com', exp: Math.floor(Date.now() / 1000) + 3600 });
+    store.writeCurrentAuth(makeAuth('a@example.com', 'acct-a', expiredJwt));
+    store.saveAccount('a');
+
+    const fakeFetch = async (url) => {
+      if (url.includes('/oauth/token')) {
+        return { ok: true, status: 200, json: async () => ({ access_token: freshJwt, refresh_token: 'rt_rotated_warm' }) };
+      }
+      return { ok: true, status: 200, text: async () => '' };
+    };
+
+    const res = await warmupSingleAccount(store, 'a', { fetchImpl: fakeFetch });
+    assert.equal(res.ok, true);
+    assert.equal(store.readCurrentAuth().obj.tokens.refresh_token, 'rt_rotated_warm');
+  } finally {
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
+test('cmdRun pre-flight switches away from a revoked active account before spawning codex', async () => {
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-run-preflight-'));
+  try {
+    const store = createStore({ codexHome });
+    store.writeCurrentAuth(makeAuth('bad@example.com', 'acct-bad', 'TOK_BAD'));
+    store.saveAccount('bad');
+    store.writeCurrentAuth(makeAuth('good@example.com', 'acct-good', 'TOK_GOOD'));
+    store.saveAccount('good');
+    store.switchToAccount('bad');
+
+    let spawnedArgs = null;
+    let activeWhenSpawned = null;
+    const fakeSpawn = (args) => {
+      spawnedArgs = args;
+      activeWhenSpawned = store.readCurrentAuth().info.email;
+      return {
+        killed: false,
+        kill() {},
+        on(ev, cb) {
+          if (ev === 'exit') setImmediate(() => cb(0));
+        },
+      };
+    };
+    const fakeStartProxy = async () => ({
+      baseUrl: 'http://127.0.0.1:49999',
+      getSwitchEvents: () => [],
+      close: async () => {},
+    });
+
+    const code = await cmdRun(store, ['exec', 'hi'], {
+      stdout: { write: () => {} },
+      stderr: { write: () => {} },
+      fetchImpl: async () => ({ status: 401 }),
+      spawnCodexImpl: fakeSpawn,
+      startProxyImpl: fakeStartProxy,
+    });
+
+    assert.equal(code, 0);
+    assert.equal(activeWhenSpawned, 'good@example.com');
+    assert.equal(store.isCoolingDown('bad'), true);
+    assert.deepEqual(spawnedArgs.slice(-2), ['exec', 'hi']);
+  } finally {
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
+test('runIsolatedOAuthLogin resolves promptly despite lingering keep-alive and idle preconnect sockets', async () => {
+  const idToken = makeJwt({
+    email: 'fresh@example.com',
+    'https://api.openai.com/auth': { chatgpt_account_id: 'acct-fresh', chatgpt_plan_type: 'plus' },
+  });
+  const idleSockets = [];
+  const startedAt = Date.now();
+
+  const authObj = await runIsolatedOAuthLogin({
+    useDefaultBrowser: true,
+    port: 0,
+    timeoutMs: 3000,
+    stdout: { write: () => {} },
+    fetchImpl: async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        access_token: 'AT_FRESH',
+        id_token: idToken,
+        refresh_token: 'RT_FRESH',
+      }),
+    }),
+    launchBrowser: (authorizeUrl) => {
+      const parsed = new URL(authorizeUrl);
+      const redirectUri = new URL(parsed.searchParams.get('redirect_uri'));
+      const state = parsed.searchParams.get('state');
+      const port = Number(redirectUri.port);
+
+      // Simulate browser opening a speculative idle preconnect socket (never closed by client)
+      const idle = net.createConnection({ host: '127.0.0.1', port });
+      idle.on('error', () => {});
+      idleSockets.push(idle);
+
+      // Simulate browser sending callback with Connection: keep-alive
+      const agent = new http.Agent({ keepAlive: true, keepAliveMsecs: 60_000 });
+      const req = http.get(
+        `http://127.0.0.1:${port}/auth/callback?code=test_code&state=${encodeURIComponent(state)}`,
+        { agent, headers: { connection: 'keep-alive' } },
+        (res) => {
+          res.resume();
+        }
+      );
+      req.on('error', () => {});
+      return { mode: 'default', browserName: 'default browser', child: null, tmpDir: null };
+    },
+  });
+
+  const elapsedMs = Date.now() - startedAt;
+  for (const s of idleSockets) s.destroy();
+
+  assert.equal(authObj.tokens.access_token, 'AT_FRESH');
+  assert.equal(authObj.tokens.refresh_token, 'RT_FRESH');
+  assert.equal(authObj.tokens.account_id, 'acct-fresh');
+  assert.ok(elapsedMs < 1000, `Expected fast resolution, got ${elapsedMs}ms`);
 });

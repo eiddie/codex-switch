@@ -3,6 +3,7 @@ import { isAccessTokenExpiring, refreshAccountAuth, DEFAULT_TOKEN_URL } from './
 
 export const DEFAULT_UPSTREAM_ORIGIN = 'https://chatgpt.com';
 export const DEFAULT_COOLDOWN_MS = 10 * 60 * 1000;
+export const REVOKED_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 
 const QUOTA_ERROR_PATTERN = /usage_limit_reached|rate_limit_exceeded|insufficient_quota|usage_not_included|quota_exceeded|too_many_requests|billing_hard_limit_reached/i;
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
@@ -151,6 +152,7 @@ export async function startFailoverProxy({
   now = () => Date.now(),
 } = {}) {
   const switchEvents = [];
+  const inFlightRefreshes = new Map();
 
   function pickInitialAccount() {
     const state = store.loadState();
@@ -181,19 +183,61 @@ export async function startFailoverProxy({
     }
   }
 
+  function markRefreshFailure(alias, err) {
+    const isRevoked = err?.status === 401 || err?.status === 400;
+    const cooldownMs = isRevoked ? REVOKED_COOLDOWN_MS : 5 * 60 * 1000;
+    const untilIso = new Date(now() + cooldownMs).toISOString();
+    const reason = isRevoked
+      ? `REVOKED (401) — run "cx relogin ${alias}"`
+      : `token refresh failed: ${err?.message || 'unknown'}`;
+    store.markCooldown(alias, untilIso, reason);
+    return { untilIso, reason };
+  }
+
+  async function refreshAccountSerialized(alias, staleAuthObj) {
+    const existing = inFlightRefreshes.get(alias);
+    if (existing) {
+      return existing;
+    }
+
+    const promise = (async () => {
+      const latest = store.readAccount(alias)?.obj;
+      const latestTokens = latest?.tokens;
+      const staleTokens = staleAuthObj?.tokens;
+      if (
+        latestTokens?.access_token &&
+        (latestTokens.access_token !== staleTokens?.access_token ||
+          latestTokens.refresh_token !== staleTokens?.refresh_token)
+      ) {
+        return latest;
+      }
+
+      const refreshed = await refreshAccountAuth(latest || staleAuthObj, {
+        fetchImpl,
+        tokenUrl,
+        now: () => new Date(now()),
+      });
+      store.updateAccountTokens(alias, refreshed, { syncIfActive: true });
+      return refreshed;
+    })();
+
+    inFlightRefreshes.set(alias, promise);
+    try {
+      return await promise;
+    } finally {
+      if (inFlightRefreshes.get(alias) === promise) {
+        inFlightRefreshes.delete(alias);
+      }
+    }
+  }
+
   async function ensureFreshAuth(alias, acct) {
     if (!acct?.obj?.tokens?.access_token) return acct.obj;
     if (!acct.obj.tokens.refresh_token) return acct.obj;
     if (!isAccessTokenExpiring(acct.obj, 60, now())) return acct.obj;
 
     store.appendProxyLog(`Refreshing expiring access_token for "${alias}"`);
-    const refreshed = await refreshAccountAuth(acct.obj, {
-      fetchImpl,
-      tokenUrl,
-      now: () => new Date(now()),
-    });
-    store.updateAccountTokens(alias, refreshed, { syncIfActive: true });
-    return refreshed;
+    return refreshAccountSerialized(alias, acct.obj);
   }
 
   async function handleRequest(req, res) {
@@ -266,8 +310,7 @@ export async function startFailoverProxy({
         try {
           authObj = await ensureFreshAuth(currentAlias, acct);
         } catch (err) {
-          const untilIso = new Date(now() + 5 * 60 * 1000).toISOString();
-          store.markCooldown(currentAlias, untilIso, `token refresh failed: ${err.message}`);
+          const { untilIso, reason } = markRefreshFailure(currentAlias, err);
           store.appendProxyLog(`Token refresh failed for "${currentAlias}": ${err.message}`);
           const next = store.getNextHealthyAccount(currentAlias, {
             exclude: tried,
@@ -276,7 +319,7 @@ export async function startFailoverProxy({
           });
           if (next) {
             store.switchToAccount(next.alias, { syncBeforeSwitch: false });
-            recordFailover(currentAlias, next.alias, 'token refresh failed', untilIso);
+            recordFailover(currentAlias, next.alias, reason, untilIso);
             currentAlias = next.alias;
             continue;
           }
@@ -303,21 +346,10 @@ export async function startFailoverProxy({
             await upstreamRes.arrayBuffer().catch(() => {});
             try {
               store.appendProxyLog(`Received HTTP 401 for "${currentAlias}", attempting OAuth refresh`);
-              authObj = await refreshAccountAuth(authObj, {
-                fetchImpl,
-                tokenUrl,
-                now: () => new Date(now()),
-              });
-              store.updateAccountTokens(currentAlias, authObj, { syncIfActive: true });
+              authObj = await refreshAccountSerialized(currentAlias, authObj);
               continue;
             } catch (refreshErr) {
-              const isRevoked = refreshErr.status === 401 || refreshErr.status === 400;
-              const cooldownMs = isRevoked ? 60 * 60 * 1000 : 5 * 60 * 1000;
-              const untilIso = new Date(now() + cooldownMs).toISOString();
-              const reason = isRevoked
-                ? `HTTP 401 revoked — run "cx relogin ${currentAlias}"`
-                : 'HTTP 401 & refresh failed';
-              store.markCooldown(currentAlias, untilIso, reason);
+              const { untilIso, reason } = markRefreshFailure(currentAlias, refreshErr);
               store.appendProxyLog(`HTTP 401 refresh failed for "${currentAlias}": ${refreshErr.message}`);
               const next = store.getNextHealthyAccount(currentAlias, {
                 exclude: tried,

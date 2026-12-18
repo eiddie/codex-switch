@@ -1,9 +1,12 @@
 import readline from 'node:readline';
 
-function formatCooldownRemaining(untilIso) {
-  if (!untilIso) return '';
-  const diffSec = Math.ceil((Date.parse(untilIso) - Date.now()) / 1000);
+function formatCooldownRemaining(cooldown) {
+  if (!cooldown?.until) return '';
+  const diffSec = Math.ceil((Date.parse(cooldown.until) - Date.now()) / 1000);
   if (diffSec <= 0) return '';
+  if (typeof cooldown.reason === 'string' && /REVOKED/i.test(cooldown.reason)) {
+    return ' [已吊销]';
+  }
   if (diffSec < 60) return ` [冷却 ${diffSec}s]`;
   const mins = Math.ceil(diffSec / 60);
   return ` [冷却 ${mins}m]`;
@@ -38,7 +41,7 @@ export async function runInteractivePicker(store, { stdout = process.stdout, std
       const activeMark = a.active ? '*' : ' ';
       const email = a.info?.email || '(API Key / Unknown)';
       const plan = a.info?.plan ? ` [${a.info.plan}]` : '';
-      const cd = a.cooldown ? formatCooldownRemaining(a.cooldown.until) : '';
+      const cd = a.cooldown ? formatCooldownRemaining(a.cooldown) : '';
       lines.push(`${cursor} ${activeMark} ${a.alias.padEnd(16)} ${email}${plan}${cd}`);
     }
 

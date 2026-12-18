@@ -4,7 +4,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { shortAccountId, validateAlias } from './auth.js';
 import { isAccessTokenExpiring, refreshAccountAuth, DEFAULT_TOKEN_URL } from './refresh.js';
-import { startFailoverProxy } from './proxy.js';
+import { startFailoverProxy, REVOKED_COOLDOWN_MS } from './proxy.js';
 import { runInteractivePicker } from './interactive.js';
 import { runIsolatedOAuthLogin } from './oauth.js';
 
@@ -21,10 +21,27 @@ function formatTime(iso) {
   return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
 }
 
+function isRevokedCooldown(cooldown) {
+  return Boolean(cooldown && typeof cooldown.reason === 'string' && /REVOKED/i.test(cooldown.reason));
+}
+
+function syncRevokedCooldown(store, alias, status, nowMs = Date.now()) {
+  if (status === 'revoked') {
+    const untilIso = new Date(nowMs + REVOKED_COOLDOWN_MS).toISOString();
+    store.markCooldown(alias, untilIso, `REVOKED (401) — run "cx relogin ${alias}"`);
+  } else if (status === 'ok') {
+    const state = store.loadState();
+    if (isRevokedCooldown(state.cooldowns[alias])) {
+      store.clearCooldown(alias);
+    }
+  }
+}
+
 function formatCooldown(cooldown) {
   if (!cooldown?.until) return 'ready';
   const diffSec = Math.ceil((Date.parse(cooldown.until) - Date.now()) / 1000);
   if (diffSec <= 0) return 'ready';
+  if (isRevokedCooldown(cooldown)) return 'revoked';
   if (diffSec < 60) return `cooldown(${diffSec}s)`;
   return `cooldown(${Math.ceil(diffSec / 60)}m)`;
 }
@@ -206,6 +223,10 @@ export function cmdUse(store, args, { stdout = process.stdout } = {}) {
     stdout.write(`已自动备份原未保存账号为 "${res.syncResult.alias}"。\n`);
   }
   stdout.write(`已切换到账号 "${res.alias}" (${res.info.email || res.info.authMode}${res.info.plan ? `, ${res.info.plan}` : ''})。\n`);
+  const stateAfterSwitch = store.loadState();
+  if (store.isCoolingDown(res.alias, stateAfterSwitch) && isRevokedCooldown(stateAfterSwitch.cooldowns[res.alias])) {
+    stdout.write(`警告: 账号 "${res.alias}" 已被标记为已吊销（401），建议先运行 "cx relogin ${res.alias}" 重新登录。\n`);
+  }
   maybeReloadDaemon(store, args, stdout);
   return 0;
 }
@@ -510,6 +531,10 @@ export async function cmdUsage(store, args = [], {
     })
   );
 
+  for (const r of results) {
+    syncRevokedCooldown(store, r.alias, r.usage.status, nowDate.getTime());
+  }
+
   if (asJson) {
     const safeOut = results.map((r) => ({
       alias: r.alias,
@@ -582,7 +607,7 @@ export async function warmupSingleAccount(store, alias, {
   if (authObj.tokens.refresh_token && isAccessTokenExpiring(authObj, 60, nowMs)) {
     try {
       authObj = await refreshAccountAuth(authObj, { fetchImpl, tokenUrl, now: () => new Date(nowMs) });
-      store.updateAccountTokens(alias, authObj, { syncIfActive: false });
+      store.updateAccountTokens(alias, authObj, { syncIfActive: true });
     } catch (err) {
       return { alias, ok: false, reason: `refresh failed (${err.status || err.message})` };
     }
@@ -643,7 +668,7 @@ export async function warmupSingleAccount(store, alias, {
     if (res.status === 401 && authObj.tokens.refresh_token) {
       try {
         authObj = await refreshAccountAuth(authObj, { fetchImpl, tokenUrl, now: () => new Date(nowMs) });
-        store.updateAccountTokens(alias, authObj, { syncIfActive: false });
+        store.updateAccountTokens(alias, authObj, { syncIfActive: true });
         res = await sendPing(authObj);
       } catch (err) {
         return { alias, ok: false, reason: `HTTP 401 & refresh failed` };
@@ -799,7 +824,7 @@ export async function cmdWarmup(store, args = [], {
   } else if (toWarm.length === 0) {
     stdout.write('\n所有可用账号的 5h 窗口均已启动，无需唤醒。\n');
   } else {
-    stdout.write(`\n唤醒完成：成功 ${warmedCount} 个${failedCount > 0 ? `，失败 ${failedCount} 个` : ''}，跳过 ${finalRows.length - toWarm.length} 个（未改动当前激活的 auth.json）。\n`);
+    stdout.write(`\n唤醒完成：成功 ${warmedCount} 个${failedCount > 0 ? `，失败 ${failedCount} 个` : ''}，跳过 ${finalRows.length - toWarm.length} 个（仅在当前激活账号发生令牌刷新时同步 auth.json）。\n`);
   }
 
   return failedCount > 0 ? 1 : 0;
@@ -890,6 +915,10 @@ export async function cmdCheck(store, {
       return { ...item, health };
     })
   );
+
+  for (const r of results) {
+    syncRevokedCooldown(store, r.alias, r.health.status);
+  }
 
   const header = `${' '.padEnd(2)} ${'ALIAS'.padEnd(16)} ${'EMAIL'.padEnd(30)} ${'PLAN'.padEnd(10)} HEALTH`;
   stdout.write(`${header}\n`);
@@ -1024,15 +1053,54 @@ export async function cmdRelogin(store, args, {
   return 0;
 }
 
-export async function cmdRun(store, args, { stdout = process.stdout, stderr = process.stderr } = {}) {
+export async function cmdRun(store, args, {
+  stdout = process.stdout,
+  stderr = process.stderr,
+  fetchImpl = globalThis.fetch,
+  checkUrl = DEFAULT_HEALTH_CHECK_URL,
+  spawnCodexImpl = spawnCodex,
+  startProxyImpl = startFailoverProxy,
+} = {}) {
+  const skipCheck = args.includes('--no-check');
+  const codexUserArgs = args.filter((a) => a !== '--no-check');
+
   // Ensure current auth is saved/synced before starting proxy
   const syncResult = store.syncCurrentAuth({ autoBackup: true });
   if (syncResult.created) {
     stdout.write(`[cx] 已自动保存当前登录账号为 "${syncResult.alias}"。\n`);
   }
 
-  const proxy = await startFailoverProxy({ store, port: 0 });
-  const codexArgs = buildProxyCodexArgs(proxy.baseUrl, args);
+  // Pre-flight check so Codex doesn't start with a known-revoked/cooling-down auth.json
+  const state = store.loadState();
+  if (state.order.length > 0) {
+    const activeAlias = state.active || state.order[0];
+    let needSwitch = store.isCoolingDown(activeAlias, state);
+    if (!needSwitch && !skipCheck) {
+      const acct = store.readAccount(activeAlias);
+      if (acct) {
+        const health = await checkSingleAccount(acct, { fetchImpl, checkUrl, timeoutMs: 5000 });
+        syncRevokedCooldown(store, activeAlias, health.status);
+        if (health.status === 'revoked') {
+          needSwitch = true;
+        }
+      }
+    }
+    if (needSwitch) {
+      const next = store.getNextHealthyAccount(activeAlias, {
+        exclude: new Set([activeAlias]),
+        allowCooledFallback: false,
+      });
+      if (next) {
+        store.switchToAccount(next.alias, { syncBeforeSwitch: false });
+        stdout.write(`[cx] 检测到当前账号 "${activeAlias}" 不可用，已自动切换到健康账号 "${next.alias}"。\n`);
+      } else {
+        stderr.write('[cx] 警告: 所有已保存账号当前均处于冷却或已吊销状态，建议先运行 "cx relogin"。\n');
+      }
+    }
+  }
+
+  const proxy = await startProxyImpl({ store, port: 0, fetchImpl });
+  const codexArgs = buildProxyCodexArgs(proxy.baseUrl, codexUserArgs);
 
   let child = null;
   const onSigInt = () => {
@@ -1047,7 +1115,7 @@ export async function cmdRun(store, args, { stdout = process.stdout, stderr = pr
   let exitCode = 0;
   try {
     exitCode = await new Promise((resolve) => {
-      child = spawnCodex(codexArgs, { stdio: 'inherit' });
+      child = spawnCodexImpl(codexArgs, { stdio: 'inherit' });
       child.on('exit', (code) => resolve(code ?? 0));
       child.on('error', (err) => {
         stderr.write(`[cx] 启动 codex 失败: ${err.message}\n`);

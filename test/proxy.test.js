@@ -259,3 +259,102 @@ test('passes through last 429 cleanly when all accounts are exhausted', async ()
     fs.rmSync(codexHome, { recursive: true, force: true });
   }
 });
+
+test('deduplicates concurrent OAuth refreshes for the same expiring account', async () => {
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-proxy-dedup-'));
+  let refreshCalls = 0;
+
+  const freshToken = makeJwt({
+    sub: 'acct-a',
+    email: 'a@example.com',
+    exp: Math.floor(Date.now() / 1000) + 7200,
+    tag: 'FRESH',
+  });
+
+  const mockServer = await startMockServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url === '/oauth/token') {
+        refreshCalls += 1;
+        setTimeout(() => {
+          res.writeHead(200, { 'content-type': 'application/json' });
+          res.end(JSON.stringify({ access_token: freshToken, refresh_token: 'rt_once' }));
+        }, 60);
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+
+  const store = createStore({ codexHome });
+  store.writeCurrentAuth(makeAuth({ email: 'a@example.com', accountId: 'acct-a', tag: 'OLD', expOffsetSec: -60 }));
+  store.saveAccount('a');
+
+  const proxy = await startFailoverProxy({
+    store,
+    upstreamOrigin: mockServer.origin,
+    tokenUrl: `${mockServer.origin}/oauth/token`,
+  });
+
+  try {
+    const [r1, r2, r3] = await Promise.all([
+      fetch(`${proxy.baseUrl}/backend-api/codex/responses`, { method: 'POST', body: '{}' }),
+      fetch(`${proxy.baseUrl}/backend-api/codex/responses`, { method: 'POST', body: '{}' }),
+      fetch(`${proxy.baseUrl}/backend-api/codex/responses`, { method: 'POST', body: '{}' }),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    assert.equal(r3.status, 200);
+    assert.equal(refreshCalls, 1);
+  } finally {
+    await proxy.close();
+    await mockServer.close();
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
+test('marks account revoked and fails over when ensureFreshAuth gets HTTP 401', async () => {
+  const codexHome = fs.mkdtempSync(path.join(os.tmpdir(), 'cx-proxy-revoked-'));
+
+  const mockServer = await startMockServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      if (req.url === '/oauth/token') {
+        res.writeHead(401, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ error: 'invalid_grant' }));
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ acct: req.headers['chatgpt-account-id'] }));
+    });
+  });
+
+  const store = createStore({ codexHome });
+  store.writeCurrentAuth(makeAuth({ email: 'a@example.com', accountId: 'acct-a', tag: 'EXP', expOffsetSec: -60 }));
+  store.saveAccount('a');
+  store.writeCurrentAuth(makeAuth({ email: 'b@example.com', accountId: 'acct-b', tag: 'OK', expOffsetSec: 3600 }));
+  store.saveAccount('b');
+  store.switchToAccount('a');
+
+  const proxy = await startFailoverProxy({
+    store,
+    upstreamOrigin: mockServer.origin,
+    tokenUrl: `${mockServer.origin}/oauth/token`,
+  });
+
+  try {
+    const resp = await fetch(`${proxy.baseUrl}/backend-api/codex/responses`, { method: 'POST', body: '{}' });
+    assert.equal(resp.status, 200);
+    const data = await resp.json();
+    assert.equal(data.acct, 'acct-b');
+
+    const state = store.loadState();
+    assert.equal(state.active, 'b');
+    assert.match(state.cooldowns.a.reason, /REVOKED/);
+  } finally {
+    await proxy.close();
+    await mockServer.close();
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  }
+});

@@ -180,3 +180,50 @@ test('rotateAccount skips accounts currently in cooldown', () => {
     fs.rmSync(codexHome, { recursive: true, force: true });
   }
 });
+
+test('syncCurrentAuth does not overwrite a newer saved profile with a stale auth.json', () => {
+  const codexHome = makeTempCodexHome();
+  try {
+    const store = createStore({ codexHome });
+    const newer = makeAuth({
+      email: 'a@example.com',
+      accountId: 'acct-a',
+      refreshToken: 'rt_newer',
+      lastRefresh: '2026-12-18T06:00:00.000Z',
+    });
+    store.writeCurrentAuth(newer);
+    store.saveAccount('a');
+
+    // Simulate a stale auth.json being present on disk
+    const stale = makeAuth({
+      email: 'a@example.com',
+      accountId: 'acct-a',
+      refreshToken: 'rt_stale',
+      lastRefresh: '2026-12-17T01:00:00.000Z',
+    });
+    store.writeCurrentAuth(stale);
+
+    const res = store.syncCurrentAuth({ autoBackup: true });
+    assert.equal(res.synced, true);
+    assert.equal(res.updated, false);
+    assert.equal(store.readAccount('a').obj.tokens.refresh_token, 'rt_newer');
+  } finally {
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  }
+});
+
+test('saveAccount clears any existing cooldown or revoked state', () => {
+  const codexHome = makeTempCodexHome();
+  try {
+    const store = createStore({ codexHome });
+    store.writeCurrentAuth(makeAuth({ email: 'a@example.com', accountId: 'acct-a' }));
+    store.saveAccount('a');
+    store.markCooldown('a', new Date(Date.now() + 86_400_000).toISOString(), 'REVOKED (401)');
+    assert.equal(store.isCoolingDown('a'), true);
+
+    store.saveAccount('a');
+    assert.equal(store.isCoolingDown('a'), false);
+  } finally {
+    fs.rmSync(codexHome, { recursive: true, force: true });
+  }
+});

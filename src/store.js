@@ -9,6 +9,27 @@ import {
   validateAlias,
 } from './auth.js';
 
+function parseTimestampMs(iso) {
+  if (!iso) return null;
+  const ms = Date.parse(iso);
+  return Number.isNaN(ms) ? null : ms;
+}
+
+function isAuthStrictlyOlder(candidateInfo, existingInfo) {
+  if (!candidateInfo || !existingInfo) return false;
+  const candRefresh = parseTimestampMs(candidateInfo.lastRefresh);
+  const existRefresh = parseTimestampMs(existingInfo.lastRefresh);
+  if (candRefresh !== null && existRefresh !== null && candRefresh !== existRefresh) {
+    return candRefresh < existRefresh;
+  }
+  const candExp = typeof candidateInfo.accessTokenExp === 'number' ? candidateInfo.accessTokenExp : null;
+  const existExp = typeof existingInfo.accessTokenExp === 'number' ? existingInfo.accessTokenExp : null;
+  if (candExp !== null && existExp !== null && candExp !== existExp) {
+    return candExp < existExp;
+  }
+  return false;
+}
+
 export function getDefaultCodexHome() {
   return process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 }
@@ -177,7 +198,8 @@ export function createStore({ codexHome = getDefaultCodexHome() } = {}) {
     const matched = findMatchingAlias(current.info, state);
     if (matched) {
       const saved = readAccount(matched);
-      const changed = !saved || saved.raw.trim() !== current.raw.trim();
+      const isOlder = Boolean(saved && isAuthStrictlyOlder(current.info, saved.info));
+      const changed = !saved || (!isOlder && saved.raw.trim() !== current.raw.trim());
       if (changed) {
         atomicWriteFile(accountFilePath(matched), current.raw);
       }
@@ -223,6 +245,7 @@ export function createStore({ codexHome = getDefaultCodexHome() } = {}) {
     if (!state.order.includes(targetAlias)) {
       state.order.push(targetAlias);
     }
+    delete state.cooldowns[targetAlias];
     state.active = targetAlias;
     saveState(state);
     return { alias: targetAlias, info: current.info };
