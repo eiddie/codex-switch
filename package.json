@@ -1,0 +1,17 @@
+{
+  "name": "codex-switch",
+  "version": "1.0.0",
+  "description": "Multi-account manager and seamless auto-failover proxy for Codex CLI",
+  "type": "module",
+  "bin": {
+    "cx": "./bin/cx.js",
+    "codex-switch": "./bin/cx.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "license": "MIT"
+}

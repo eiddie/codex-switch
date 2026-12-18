@@ -1,0 +1,28 @@
+# Dependencies
+node_modules/
+
+# Logs & temporary files
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+*.tmp
+*.tmp.*
+
+# Test & coverage
+coverage/
+
+# Environment & local Codex credentials (defensive)
+.env
+.env.*
+auth.json
+accounts/
+.codex/
+
+# OS & editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+.vscode/
+.idea/
